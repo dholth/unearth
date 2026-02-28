@@ -6,12 +6,14 @@ import ipaddress
 import json
 import logging
 import mimetypes
+import typing
 from datetime import datetime
 from html.parser import HTMLParser
 from typing import Iterable, Mapping, NamedTuple
 from urllib import parse
 
-from unearth.fetchers import Fetcher, Response
+if typing.TYPE_CHECKING:
+    from unearth.fetchers import Fetcher, Response
 from unearth.link import Link
 from unearth.utils import is_archive_file
 

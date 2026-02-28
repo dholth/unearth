@@ -1,9 +1,14 @@
 import datetime
+import hashlib
+import json
+from urllib.parse import urlparse
 
+import httpx
 import pytest
 
 from unearth import Link
 from unearth.evaluator import TargetPython
+from unearth.fetchers import AsyncPyPIClient
 from unearth.finder import PackageFinder
 
 pytestmark = pytest.mark.usefixtures("content_type")
@@ -252,3 +257,74 @@ def test_exclude_newer_than(pypi_session, content_type):
         assert len(matches) == 2
     else:
         assert not matches
+
+
+def test_afind_all_packages():
+    async def run() -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            parsed = urlparse(str(request.url))
+            if parsed.path == "/simple/demo/":
+                payload = {
+                    "files": [
+                        {
+                            "url": "https://example.org/files/demo-2.0.0-py3-none-any.whl"
+                        },
+                        {"url": "https://example.org/files/demo-1.0.0.tar.gz"},
+                    ]
+                }
+                return httpx.Response(
+                    200,
+                    headers={"Content-Type": "application/vnd.pypi.simple.v1+json"},
+                    content=json.dumps(payload).encode(),
+                    request=request,
+                )
+            return httpx.Response(404, request=request)
+
+        finder = PackageFinder(
+            index_urls=["https://example.org/simple/"],
+            ignore_compatibility=True,
+        )
+
+        async with AsyncPyPIClient(transport=httpx.MockTransport(handler)) as session:
+            found = await finder.afind_all_packages("demo", session)
+
+        assert [package.version for package in found] == ["2.0.0", "1.0.0"]
+
+    import asyncio
+
+    asyncio.run(run())
+
+
+def test_afind_all_packages_with_hashes():
+    artifact = b"demo-package-content"
+    digest = hashlib.sha256(artifact).hexdigest()
+
+    async def run() -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            parsed = urlparse(str(request.url))
+            if parsed.path == "/simple/demo/":
+                page = """<html><body><a href='https://example.org/files/demo-1.0.0.tar.gz'>demo</a></body></html>"""
+                return httpx.Response(
+                    200,
+                    headers={"Content-Type": "text/html"},
+                    content=page.encode(),
+                    request=request,
+                )
+            if parsed.path == "/files/demo-1.0.0.tar.gz":
+                return httpx.Response(200, content=artifact, request=request)
+            return httpx.Response(404, request=request)
+
+        finder = PackageFinder(
+            index_urls=["https://example.org/simple/"],
+            ignore_compatibility=True,
+        )
+        async with AsyncPyPIClient(transport=httpx.MockTransport(handler)) as session:
+            found = await finder.afind_all_packages(
+                "demo", session, hashes={"sha256": [digest]}
+            )
+
+        assert [package.version for package in found] == ["1.0.0"]
+
+    import asyncio
+
+    asyncio.run(run())

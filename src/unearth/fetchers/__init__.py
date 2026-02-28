@@ -2,6 +2,11 @@ from __future__ import annotations
 
 from typing import ContextManager, Iterable, Iterator, Mapping, Protocol
 
+from unearth.fetchers.async_ import AsyncPyPIClient as AsyncPyPIClient
+from unearth.fetchers.async_ import (
+    collect_links_from_location_async as collect_links_from_location_async,
+)
+from unearth.fetchers.async_ import validate_hashes_async as validate_hashes_async
 from unearth.fetchers.sync import PyPIClient as PyPIClient
 
 DEFAULT_MAX_RETRIES = 5

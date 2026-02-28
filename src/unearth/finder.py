@@ -9,9 +9,10 @@ import os
 import pathlib
 import posixpath
 import warnings
+from dataclasses import dataclass
 from datetime import datetime
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING, Any, Generator, Iterable, NamedTuple, Sequence
+from typing import TYPE_CHECKING, Any, Generator, Iterable, NamedTuple, Sequence, cast
 
 import packaging.requirements
 from packaging.utils import BuildTag, canonicalize_name, parse_wheel_filename
@@ -28,7 +29,11 @@ from unearth.evaluator import (
     is_equality_specifier,
     validate_hashes,
 )
-from unearth.fetchers import Fetcher
+from unearth.fetchers import AsyncPyPIClient, Fetcher
+from unearth.fetchers.async_ import (
+    collect_links_from_location_async,
+    validate_hashes_async,
+)
 from unearth.fetchers.sync import PyPIClient
 from unearth.link import Link
 from unearth.preparer import noop_download_reporter, noop_unpack_reporter, unpack_link
@@ -71,6 +76,12 @@ class BestMatch(NamedTuple):
     applicable: Sequence[Package]
     #: All candidates found for the requirement.
     candidates: Sequence[Package]
+
+
+@dataclass(frozen=True)
+class _SourceRequest:
+    location: Link
+    expand: bool
 
 
 class PackageFinder:
@@ -147,7 +158,7 @@ class PackageFinder:
             session.auth = MultiDomainBasicAuth(index_urls=index_urls)
             atexit.register(session.close)
             self._session = session
-        return self._session
+        return cast(Fetcher, self._session)
 
     def add_index_url(self, url: str) -> None:
         """Add an index URL to the finder search scope.
@@ -276,33 +287,51 @@ class PackageFinder:
         """
         evaluator = self.build_evaluator(package_name, allow_yanked)
 
-        def find_one_source(source: Source) -> Iterable[Package]:
-            if source["type"] == "index":
-                link = self._build_index_page_link(source["url"], package_name)
-                result = self._evaluate_links(
-                    collect_links_from_location(
-                        self.session, link, headers=self.headers
-                    ),
-                    evaluator,
-                )
-            else:
-                link = self._build_find_link(source["url"])
-                result = self._evaluate_links(
-                    collect_links_from_location(
-                        self.session, link, expand=True, headers=self.headers
-                    ),
-                    evaluator,
-                )
+        per_source: list[Iterable[Package]] = []
+        for request in self._iter_source_requests(package_name):
+            links = collect_links_from_location(
+                self.session,
+                request.location,
+                expand=request.expand,
+                headers=self.headers,
+            )
+            packages = self._evaluate_links(links, evaluator)
             if self.respect_source_order:
                 # Sort the result within the individual source.
-                return sorted(result, key=self._sort_key, reverse=True)
-            return result
+                packages = sorted(packages, key=self._sort_key, reverse=True)
+            per_source.append(packages)
 
-        all_packages = itertools.chain.from_iterable(map(find_one_source, self.sources))
+        all_packages = itertools.chain.from_iterable(per_source)
         if self.respect_source_order:
             return all_packages
         # Otherwise, sort the result across all sources.
         return sorted(all_packages, key=self._sort_key, reverse=True)
+
+    def _iter_source_requests(self, package_name: str) -> Iterable[_SourceRequest]:
+        """Build source requests without performing any I/O."""
+        for source in self.sources:
+            if source["type"] == "index":
+                yield _SourceRequest(
+                    location=self._build_index_page_link(source["url"], package_name),
+                    expand=False,
+                )
+            else:
+                yield _SourceRequest(
+                    location=self._build_find_link(source["url"]),
+                    expand=True,
+                )
+
+    async def _aevaluate_hashes(
+        self,
+        session: AsyncPyPIClient,
+        packages: Iterable[Package],
+        hashes: dict[str, list[str]],
+    ) -> list[Package]:
+        matched: list[Package] = []
+        for package in packages:
+            if await validate_hashes_async(package, hashes, session):
+                matched.append(package)
+        return matched
 
     def find_all_packages(
         self,
@@ -325,6 +354,36 @@ class PackageFinder:
                 self._find_packages(package_name, allow_yanked), hashes=hashes or {}
             )
         )
+
+    async def afind_all_packages(
+        self,
+        package_name: str,
+        session: AsyncPyPIClient,
+        allow_yanked: bool = False,
+        hashes: dict[str, list[str]] | None = None,
+    ) -> Sequence[Package]:
+        """Find all packages with the given package name asynchronously."""
+
+        evaluator = self.build_evaluator(package_name, allow_yanked)
+        per_source: list[Iterable[Package]] = []
+
+        for request in self._iter_source_requests(package_name):
+            links = await collect_links_from_location_async(
+                session,
+                request.location,
+                expand=request.expand,
+                headers=self.headers,
+            )
+            packages = self._evaluate_links(links, evaluator)
+            if self.respect_source_order:
+                packages = sorted(packages, key=self._sort_key, reverse=True)
+            per_source.append(packages)
+
+        all_packages = itertools.chain.from_iterable(per_source)
+        if not self.respect_source_order:
+            all_packages = sorted(all_packages, key=self._sort_key, reverse=True)
+
+        return await self._aevaluate_hashes(session, all_packages, hashes or {})
 
     def _find_packages_from_requirement(
         self,
